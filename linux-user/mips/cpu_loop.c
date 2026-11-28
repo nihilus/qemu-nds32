@@ -78,7 +78,8 @@ void cpu_loop(CPUMIPSState *env)
 
         switch(trapnr) {
         case EXCP_SYSCALL:
-            env->active_tc.PC += 4;
+            /* nanoMIPS SYSCALL is 16-bit; o32 SYSCALL is 32-bit. */
+            env->active_tc.PC += (env->insn_flags & ISA_NANOMIPS32) ? 2 : 4;
 # ifdef TARGET_ABI_MIPSO32
             syscall_num = env->active_tc.gpr[2] - 4000;
             if (syscall_num >= sizeof(mips_syscall_args)) {
