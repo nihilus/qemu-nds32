@@ -410,6 +410,392 @@ static void gen_mul64(TCGv_i64 r, TCGv a, TCGv b, bool sign)
     tcg_gen_concat_i32_i64(r, lo, hi);
 }
 
+/* Saturate a wide signed value into the signed range of "bits" bits. */
+static void gen_sat_from_i64(TCGv dst, TCGv_i64 val, int bits)
+{
+    TCGv_i64 r = tcg_temp_new_i64();
+    int64_t lo = -((int64_t)1 << (bits - 1));
+    int64_t hi = ((int64_t)1 << (bits - 1)) - 1;
+
+    tcg_gen_mov_i64(r, val);
+    tcg_gen_movcond_i64(TCG_COND_LT, r, val, tcg_constant_i64(lo),
+                        tcg_constant_i64(lo), r);
+    tcg_gen_movcond_i64(TCG_COND_GT, r, val, tcg_constant_i64(hi),
+                        tcg_constant_i64(hi), r);
+    tcg_gen_extrl_i64_i32(dst, r);
+}
+
+static void gen_sat_addsub(TCGv dst, TCGv a, TCGv b, int bits, bool sub)
+{
+    TCGv_i64 x = tcg_temp_new_i64(), y = tcg_temp_new_i64();
+    TCGv_i64 r = tcg_temp_new_i64();
+
+    tcg_gen_ext_i32_i64(x, a);
+    tcg_gen_ext_i32_i64(y, b);
+    if (sub) {
+        tcg_gen_sub_i64(r, x, y);
+    } else {
+        tcg_gen_add_i64(r, x, y);
+    }
+    gen_sat_from_i64(dst, r, bits);
+}
+
+/* kaddh/ksubh add in 32 bits first, then saturate the wrapped result. */
+static void gen_sat_half_result(TCGv dst, TCGv a, TCGv b, bool sub)
+{
+    TCGv w = tcg_temp_new();
+    TCGv_i64 x = tcg_temp_new_i64();
+
+    if (sub) {
+        tcg_gen_sub_i32(w, a, b);
+    } else {
+        tcg_gen_add_i32(w, a, b);
+    }
+    tcg_gen_ext_i32_i64(x, w);
+    gen_sat_from_i64(dst, x, 16);
+}
+
+/* Saturating add/sub applied independently to each byte or halfword. */
+static void gen_sat_simd(TCGv dst, TCGv a, TCGv b, int width, bool sub)
+{
+    TCGv va = tcg_temp_new(), vb = tcg_temp_new(), vd = tcg_temp_new();
+
+    tcg_gen_mov_i32(va, a);
+    tcg_gen_mov_i32(vb, b);
+    tcg_gen_mov_i32(vd, dst);
+    for (int i = 0; i < 32 / width; i++) {
+        TCGv x = tcg_temp_new(), y = tcg_temp_new(), r = tcg_temp_new();
+
+        tcg_gen_sextract_i32(x, va, i * width, width);
+        tcg_gen_sextract_i32(y, vb, i * width, width);
+        gen_sat_addsub(r, x, y, width, sub);
+        tcg_gen_deposit_i32(vd, vd, r, i * width, width);
+    }
+    tcg_gen_mov_i32(dst, vd);
+}
+
+/* Sum of absolute byte differences, optionally accumulated into rt. */
+static void gen_pbsad(TCGv dst, TCGv a, TCGv b, bool accum)
+{
+    TCGv va = tcg_temp_new(), vb = tcg_temp_new(), sum = tcg_temp_new();
+
+    tcg_gen_mov_i32(va, a);
+    tcg_gen_mov_i32(vb, b);
+    tcg_gen_movi_i32(sum, 0);
+    for (int i = 0; i < 4; i++) {
+        TCGv x = tcg_temp_new(), y = tcg_temp_new();
+
+        tcg_gen_extract_i32(x, va, i * 8, 8);
+        tcg_gen_extract_i32(y, vb, i * 8, 8);
+        tcg_gen_sub_i32(x, x, y);
+        tcg_gen_abs_i32(x, x);
+        tcg_gen_add_i32(sum, sum, x);
+    }
+    if (accum) {
+        tcg_gen_add_i32(dst, dst, sum);
+    } else {
+        tcg_gen_mov_i32(dst, sum);
+    }
+}
+
+/* Saturate a wide signed value into [0, 2^bits - 1]. */
+static void gen_sat_u_from_i64(TCGv dst, TCGv_i64 val, int bits)
+{
+    TCGv_i64 r = tcg_temp_new_i64();
+    int64_t hi = ((int64_t)1 << bits) - 1;
+
+    tcg_gen_mov_i64(r, val);
+    tcg_gen_movcond_i64(TCG_COND_LT, r, val, tcg_constant_i64(0),
+                        tcg_constant_i64(0), r);
+    tcg_gen_movcond_i64(TCG_COND_GT, r, val, tcg_constant_i64(hi),
+                        tcg_constant_i64(hi), r);
+    tcg_gen_extrl_i64_i32(dst, r);
+}
+
+static void gen_ext_s16_to_i64(TCGv_i64 dst, TCGv src, int pos)
+{
+    TCGv t = tcg_temp_new();
+
+    tcg_gen_sextract_i32(t, src, pos, 16);
+    tcg_gen_ext_i32_i64(dst, t);
+}
+
+/* kdm*: twice the product of two selected signed halfwords, clamped to s32. */
+static void gen_kdm(TCGv dst, TCGv a, TCGv b, int apos, int bpos)
+{
+    TCGv_i64 x = tcg_temp_new_i64(), y = tcg_temp_new_i64();
+    TCGv_i64 p = tcg_temp_new_i64();
+
+    gen_ext_s16_to_i64(x, a, apos);
+    gen_ext_s16_to_i64(y, b, bpos);
+    tcg_gen_mul_i64(p, x, y);
+    tcg_gen_shli_i64(p, p, 1);
+    gen_sat_from_i64(dst, p, 32);
+}
+
+/* khm*: selected signed halfword product >> 15, clamped to s16. */
+static void gen_khm(TCGv dst, TCGv a, TCGv b, int apos, int bpos)
+{
+    TCGv_i64 x = tcg_temp_new_i64(), y = tcg_temp_new_i64();
+    TCGv_i64 p = tcg_temp_new_i64();
+
+    gen_ext_s16_to_i64(x, a, apos);
+    gen_ext_s16_to_i64(y, b, bpos);
+    tcg_gen_mul_i64(p, x, y);
+    tcg_gen_sari_i64(p, p, 15);
+    gen_sat_from_i64(dst, p, 16);
+}
+
+static void gen_khm16(TCGv dst, TCGv a, TCGv b, bool cross)
+{
+    TCGv va = tcg_temp_new(), vb = tcg_temp_new(), vd = tcg_temp_new();
+
+    tcg_gen_mov_i32(va, a);
+    tcg_gen_mov_i32(vb, b);
+    tcg_gen_mov_i32(vd, dst);
+    for (int i = 0; i < 2; i++) {
+        TCGv r = tcg_temp_new();
+        int bpos = cross ? (1 - i) * 16 : i * 16;
+        int dpos = cross ? (1 - i) * 16 : i * 16;
+
+        gen_khm(r, va, vb, i * 16, bpos);
+        tcg_gen_deposit_i32(vd, vd, r, dpos, 16);
+    }
+    tcg_gen_mov_i32(dst, vd);
+}
+
+static void gen_sat_addsub_u(TCGv dst, TCGv a, TCGv b, int bits, bool sub)
+{
+    TCGv_i64 x = tcg_temp_new_i64(), y = tcg_temp_new_i64();
+    TCGv_i64 r = tcg_temp_new_i64();
+
+    tcg_gen_extu_i32_i64(x, a);
+    tcg_gen_extu_i32_i64(y, b);
+    if (sub) {
+        tcg_gen_sub_i64(r, x, y);
+    } else {
+        tcg_gen_add_i64(r, x, y);
+    }
+    gen_sat_u_from_i64(dst, r, bits);
+}
+
+/* Per-halfword/per-byte saturating add or subtract with unsigned lanes. */
+static void gen_sat_simd_u(TCGv dst, TCGv a, TCGv b, int width, bool sub)
+{
+    TCGv va = tcg_temp_new(), vb = tcg_temp_new(), vd = tcg_temp_new();
+
+    tcg_gen_mov_i32(va, a);
+    tcg_gen_mov_i32(vb, b);
+    tcg_gen_mov_i32(vd, dst);
+    for (int i = 0; i < 32 / width; i++) {
+        TCGv x = tcg_temp_new(), y = tcg_temp_new(), r = tcg_temp_new();
+
+        tcg_gen_extract_i32(x, va, i * width, width);
+        tcg_gen_extract_i32(y, vb, i * width, width);
+        gen_sat_addsub_u(r, x, y, width, sub);
+        tcg_gen_deposit_i32(vd, vd, r, i * width, width);
+    }
+    tcg_gen_mov_i32(dst, vd);
+}
+
+/* kcras16/kcrsa16 and their unsigned forms: lane 0 and lane 1 use
+ * opposite operations, crossing the two operands' halfwords. */
+static void gen_simd_cross(TCGv dst, TCGv a, TCGv b, bool swapped,
+                           bool uns, int width)
+{
+    TCGv va = tcg_temp_new(), vb = tcg_temp_new(), vd = tcg_temp_new();
+
+    tcg_gen_mov_i32(va, a);
+    tcg_gen_mov_i32(vb, b);
+    tcg_gen_mov_i32(vd, dst);
+    for (int i = 0; i < 32 / width; i++) {
+        TCGv x = tcg_temp_new(), y = tcg_temp_new(), r = tcg_temp_new();
+        bool sub = (i == 0) ^ swapped;
+        int ypos = (1 - i) * width;
+
+        if (uns) {
+            tcg_gen_extract_i32(x, va, i * width, width);
+            tcg_gen_extract_i32(y, vb, ypos, width);
+            gen_sat_addsub_u(r, x, y, width, sub);
+        } else {
+            tcg_gen_sextract_i32(x, va, i * width, width);
+            tcg_gen_sextract_i32(y, vb, ypos, width);
+            gen_sat_addsub(r, x, y, width, sub);
+        }
+        tcg_gen_deposit_i32(vd, vd, r, i * width, width);
+    }
+    tcg_gen_mov_i32(dst, vd);
+}
+
+/* sunpkd/zunpkd: widen two bytes into the two result halfwords. */
+static void gen_simd_unpack(TCGv dst, TCGv a, int byte_hi, int byte_lo,
+                            bool sign)
+{
+    TCGv x = tcg_temp_new(), y = tcg_temp_new();
+
+    if (sign) {
+        tcg_gen_sextract_i32(x, a, byte_hi * 8, 8);
+        tcg_gen_sextract_i32(y, a, byte_lo * 8, 8);
+    } else {
+        tcg_gen_extract_i32(x, a, byte_hi * 8, 8);
+        tcg_gen_extract_i32(y, a, byte_lo * 8, 8);
+    }
+    tcg_gen_ext16u_i32(x, x);
+    tcg_gen_shli_i32(x, x, 16);
+    tcg_gen_ext16u_i32(y, y);
+    tcg_gen_or_i32(dst, x, y);
+}
+
+static void gen_sat_abs_simd(TCGv dst, TCGv a, int width)
+{
+    TCGv va = tcg_temp_new(), vd = tcg_temp_new();
+    int32_t max = (1 << (width - 1)) - 1;
+
+    tcg_gen_mov_i32(va, a);
+    tcg_gen_mov_i32(vd, dst);
+    for (int i = 0; i < 32 / width; i++) {
+        TCGv x = tcg_temp_new(), r = tcg_temp_new();
+
+        tcg_gen_sextract_i32(x, va, i * width, width);
+        tcg_gen_abs_i32(r, x);
+        tcg_gen_movcond_i32(TCG_COND_GT, r, r, tcg_constant_i32(max),
+                            tcg_constant_i32(max), r);
+        tcg_gen_deposit_i32(vd, vd, r, i * width, width);
+    }
+    tcg_gen_mov_i32(dst, vd);
+}
+
+/* String extension byte searches return the matching byte index minus four,
+ * or zero when no byte matches. */
+static void gen_find_byte(TCGv dst, TCGv a, TCGv b, int mode)
+{
+    TCGv va = tcg_temp_new(), vb = tcg_temp_new();
+    TCGLabel *done = gen_new_label();
+
+    tcg_gen_mov_i32(va, a);
+    tcg_gen_mov_i32(vb, b);
+    tcg_gen_movi_i32(dst, 0);
+    for (int n = 0; n < 4; n++) {
+        int i = mode == 1 ? 3 - n : n;
+        TCGLabel *skip = gen_new_label();
+        TCGv x = tcg_temp_new(), y = tcg_temp_new(), hit = tcg_temp_new();
+
+        tcg_gen_extract_i32(x, va, i * 8, 8);
+        tcg_gen_extract_i32(y, vb, i * 8, 8);
+        switch (mode) {
+        case 0: /* ffb: first byte equal to b's low byte */
+            tcg_gen_andi_i32(y, vb, 0xff);
+            tcg_gen_setcond_i32(TCG_COND_EQ, hit, x, y);
+            break;
+        case 2: /* ffmism: first differing byte */
+            tcg_gen_setcond_i32(TCG_COND_NE, hit, x, y);
+            break;
+        case 1: /* flmism: last differing byte */
+            tcg_gen_setcond_i32(TCG_COND_NE, hit, x, y);
+            break;
+        default: /* ffzmism: first zero or differing byte */
+            {
+                TCGv zero = tcg_temp_new(), diff = tcg_temp_new();
+                tcg_gen_setcondi_i32(TCG_COND_EQ, zero, x, 0);
+                tcg_gen_setcond_i32(TCG_COND_NE, diff, x, y);
+                tcg_gen_or_i32(hit, zero, diff);
+            }
+            break;
+        }
+        tcg_gen_brcondi_i32(TCG_COND_EQ, hit, 0, skip);
+        tcg_gen_movi_i32(dst, i - 4);
+        tcg_gen_br(done);
+        gen_set_label(skip);
+    }
+    gen_set_label(done);
+}
+
+/* sclip16/uclip16: clamp each halfword to a signed/unsigned N-bit range. */
+static void gen_sat_clip16(TCGv dst, TCGv a, int imm, bool uns)
+{
+    TCGv va = tcg_temp_new(), vd = tcg_temp_new();
+
+    tcg_gen_mov_i32(va, a);
+    tcg_gen_mov_i32(vd, dst);
+    for (int i = 0; i < 2; i++) {
+        TCGv x = tcg_temp_new(), r = tcg_temp_new();
+        TCGv_i64 v = tcg_temp_new_i64();
+
+        if (uns) {
+            tcg_gen_extract_i32(x, va, i * 16, 16);
+            tcg_gen_extu_i32_i64(v, x);
+            gen_sat_u_from_i64(r, v, imm);
+        } else {
+            tcg_gen_sextract_i32(x, va, i * 16, 16);
+            tcg_gen_ext_i32_i64(v, x);
+            gen_sat_from_i64(r, v, imm + 1);
+        }
+        tcg_gen_deposit_i32(vd, vd, r, i * 16, 16);
+    }
+    tcg_gen_mov_i32(dst, vd);
+}
+
+/* Signed 16x16 product of two selected halfwords, into a 32-bit result. */
+static void gen_half_mul(TCGv dst, TCGv a, TCGv b, int apos, int bpos)
+{
+    TCGv x = tcg_temp_new(), y = tcg_temp_new();
+
+    tcg_gen_sextract_i32(x, a, apos, 16);
+    tcg_gen_sextract_i32(y, b, bpos, 16);
+    tcg_gen_mul_i32(dst, x, y);
+}
+
+/* smalda: sum of the two same-position halfword products. */
+static void gen_dual_add(TCGv dst, TCGv a, TCGv b)
+{
+    TCGv lo = tcg_temp_new(), hi = tcg_temp_new();
+
+    gen_half_mul(lo, a, b, 0, 0);
+    gen_half_mul(hi, a, b, 16, 16);
+    tcg_gen_add_i32(dst, lo, hi);
+}
+
+/* Saturating shift left by an immediate, per word or per halfword. */
+static void gen_sat_shl_imm(TCGv dst, TCGv a, int shift, int width)
+{
+    TCGv va = tcg_temp_new(), vd = tcg_temp_new();
+
+    tcg_gen_mov_i32(va, a);
+    tcg_gen_mov_i32(vd, dst);
+    for (int i = 0; i < 32 / width; i++) {
+        TCGv x = tcg_temp_new(), r = tcg_temp_new();
+        TCGv_i64 v = tcg_temp_new_i64();
+
+        if (width == 16) {
+            tcg_gen_sextract_i32(x, va, i * 16, 16);
+        } else {
+            tcg_gen_mov_i32(x, va);
+        }
+        tcg_gen_ext_i32_i64(v, x);
+        tcg_gen_shli_i64(v, v, shift);
+        gen_sat_from_i64(r, v, width);
+        tcg_gen_deposit_i32(vd, vd, r, i * width, width);
+    }
+    tcg_gen_mov_i32(dst, vd);
+}
+
+/* 64-bit register-pair add or subtract: rt and rt+1 are the result pair. */
+static void gen_alu64(TCGv dst_lo, TCGv dst_hi, TCGv a, TCGv a_hi,
+                      TCGv b, TCGv b_hi, bool sub)
+{
+    TCGv_i64 x = tcg_temp_new_i64(), y = tcg_temp_new_i64();
+    TCGv_i64 r = tcg_temp_new_i64();
+
+    tcg_gen_concat_i32_i64(x, a, a_hi);
+    tcg_gen_concat_i32_i64(y, b, b_hi);
+    if (sub) {
+        tcg_gen_sub_i64(r, x, y);
+    } else {
+        tcg_gen_add_i64(r, x, y);
+    }
+    tcg_gen_extr_i64_i32(dst_lo, dst_hi, r);
+}
+
 static void gen_alu2(DisasContext *dc, uint32_t insn)
 {
     int rt = extract32(insn, 20, 5);
@@ -425,8 +811,42 @@ static void gen_alu2(DisasContext *dc, uint32_t insn)
     TCGv_i64 p = tcg_temp_new_i64();
     TCGv_i64 acc = tcg_temp_new_i64();
 
+    if (sub == 0x0e && (insn & 0x40)) {
+        /* ffbi: bit 6 is the opcode flag, bits 7..11 hold the byte. */
+        gen_find_byte(d, a, tcg_constant_i32(extract32(insn, 7, 5)), 0);
+        return;
+    }
+    if (sub == 0x14 && grp < 16) {
+        int apos = (grp & 2) ? 16 : 0;
+        int bpos = (grp & 1) ? 16 : 0;
+
+        if (grp & 8) {
+            if (grp == 12 || grp == 13) {
+                gen_khm16(d, a, b, grp == 13);
+            } else {
+                gen_reserved(dc);
+            }
+        } else if (grp & 4) {
+            gen_khm(d, a, b, apos, bpos);
+        } else {
+            gen_kdm(d, a, b, apos, bpos);
+        }
+        return;
+    }
     if (grp == 1) {
         switch (sub) {
+        case 0x0f: /* flmism */
+            gen_find_byte(d, a, b, 1);
+            return;
+        case 0x08: /* smalda */
+            gen_dual_add(d, a, b);
+            return;
+        case 0x18: /* kaddh */
+            gen_sat_half_result(d, a, b, false);
+            return;
+        case 0x19: /* ksubh */
+            gen_sat_half_result(d, a, b, true);
+            return;
         case 0x28: /* mulsr64 */
         case 0x29: /* mulr64 */
             {
@@ -458,15 +878,161 @@ static void gen_alu2(DisasContext *dc, uint32_t insn)
         gen_reserved(dc);
         return;
     }
+    if (grp == 2) {
+        switch (sub) {
+        case 0x00: /* kadd16 */
+            gen_sat_simd(d, a, b, 16, false);
+            return;
+        case 0x01: /* ksub16 */
+            gen_sat_simd(d, a, b, 16, true);
+            return;
+        case 0x02: /* kcras16 */
+            gen_simd_cross(d, a, b, false, false, 16);
+            return;
+        case 0x10: /* smbb */
+            gen_half_mul(d, a, b, 0, 0);
+            return;
+        case 0x11: /* smbt */
+            gen_half_mul(d, a, b, 0, 16);
+            return;
+        case 0x12: /* smtt */
+            gen_half_mul(d, a, b, 16, 16);
+            return;
+        case 0x15: /* kmabb */
+            gen_half_mul(d, a, b, 0, 0);
+            return;
+        case 0x16: /* kmabt */
+            gen_half_mul(d, a, b, 0, 16);
+            return;
+        case 0x17: /* kmatt */
+            gen_half_mul(d, a, b, 16, 16);
+            return;
+        case 0x03: /* kcrsa16 */
+            gen_simd_cross(d, a, b, true, false, 16);
+            return;
+        case 0x04: /* kadd8 */
+            gen_sat_simd(d, a, b, 8, false);
+            return;
+        case 0x05: /* ksub8 */
+            gen_sat_simd(d, a, b, 8, true);
+            return;
+        case 0x08: /* ukadd16 */
+            gen_sat_simd_u(d, a, b, 16, false);
+            return;
+        case 0x09: /* uksub16 */
+            gen_sat_simd_u(d, a, b, 16, true);
+            return;
+        case 0x0a: /* ukcras16 */
+            gen_simd_cross(d, a, b, false, true, 16);
+            return;
+        case 0x0b: /* ukcrsa16 */
+            gen_simd_cross(d, a, b, true, true, 16);
+            return;
+        case 0x0c: /* ukadd8 */
+            gen_sat_simd_u(d, a, b, 8, false);
+            return;
+        case 0x0d: /* uksub8 */
+            gen_sat_simd_u(d, a, b, 8, true);
+            return;
+        case 0x0f: /* one-operand DSP forms */
+            if (extract32(insn, 10, 5) >= 16) {
+                /* insb: the low two bits of the selector are the lane. */
+                tcg_gen_ext8u_i32(t, a);
+                tcg_gen_shli_i32(t, t, extract32(insn, 10, 2) * 8);
+                tcg_gen_mov_i32(d, t);
+                return;
+            }
+            switch (extract32(insn, 10, 5)) {
+            case 0: /* sunpkd810 */
+                gen_simd_unpack(d, a, 1, 0, true);
+                return;
+            case 1: /* sunpkd820 */
+                gen_simd_unpack(d, a, 2, 0, true);
+                return;
+            case 2: /* sunpkd830 */
+                gen_simd_unpack(d, a, 3, 0, true);
+                return;
+            case 3: /* sunpkd831 */
+                gen_simd_unpack(d, a, 3, 1, true);
+                return;
+            case 4: /* zunpkd810 */
+                gen_simd_unpack(d, a, 1, 0, false);
+                return;
+            case 5: /* zunpkd820 */
+                gen_simd_unpack(d, a, 2, 0, false);
+                return;
+            case 6: /* zunpkd830 */
+                gen_simd_unpack(d, a, 3, 0, false);
+                return;
+            case 7: /* zunpkd831 */
+                gen_simd_unpack(d, a, 3, 1, false);
+                return;
+            case 8: /* kabs16 */
+                gen_sat_abs_simd(d, a, 16);
+                return;
+            case 12: /* kabs8 */
+                gen_sat_abs_simd(d, a, 8);
+                return;
+            default:
+                gen_reserved(dc);
+                return;
+            }
+        default:
+            gen_reserved(dc);
+            return;
+        }
+    }
+    if (grp == 3) {
+        int imm = rb;
+
+        switch (sub) {
+        case 0x11: /* sclip16 */
+            gen_sat_clip16(d, a, imm, false);
+            return;
+        case 0x19: /* uclip16 */
+            gen_sat_clip16(d, a, imm, true);
+            return;
+        case 0x2d: /* kslli16 */
+            gen_sat_shl_imm(d, a, imm, 16);
+            return;
+        case 0x2e: /* kslli */
+            gen_sat_shl_imm(d, a, imm, 32);
+            return;
+        default:
+            gen_reserved(dc);
+            return;
+        }
+    }
     if (grp != 0) {
         gen_reserved(dc);
         return;
     }
 
     switch (sub) {
+    case 0x0e: /* ffb */
+        gen_find_byte(d, a, b, 0);
+        return;
+    case 0x0f: /* ffmism */
+        gen_find_byte(d, a, b, 2);
+        return;
+    case 0x17: /* ffzmism */
+        gen_find_byte(d, a, b, 3);
+        return;
+    case 0x30: /* add64 */
+    case 0x34: /* sub64 */
+        gen_alu64(cpu_R[rt], cpu_R[(rt + 1) & 31], a,
+                  cpu_R[(ra + 1) & 31], b, cpu_R[(rb + 1) & 31],
+                  sub == 0x34);
+        return;
     case 0x00:
         tcg_gen_smax_i32(d, a, b);
         break;
+    case 0x18: /* kaddw: signed saturating word add */
+        gen_sat_addsub(d, a, b, 32, false);
+        return;
+    case 0x19: /* ksubw: signed saturating word subtract */
+        gen_sat_addsub(d, a, b, 32, true);
+        return;
     case 0x01:
         tcg_gen_smin_i32(d, a, b);
         break;
@@ -962,6 +1528,23 @@ static void decode32(DisasContext *dc, uint32_t insn)
         break;
     case 0x33:
         tcg_gen_andi_i32(cpu_R[rt], cpu_R[ra], ~imm15u);
+        break;
+    case 0x38: /* SIMD: pbsad / pbsada */
+        {
+            int rb = extract32(insn, 10, 5);
+
+            switch (insn & 0x3f) {
+            case 0:
+                gen_pbsad(cpu_R[rt], cpu_R[ra], cpu_R[rb], false);
+                break;
+            case 1:
+                gen_pbsad(cpu_R[rt], cpu_R[ra], cpu_R[rb], true);
+                break;
+            default:
+                gen_reserved(dc);
+                break;
+            }
+        }
         break;
     default:
         gen_reserved(dc);
