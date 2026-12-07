@@ -175,6 +175,86 @@ static void gen_ldst_imm(DisasContext *dc, bool store, MemOp mop, int rt,
 }
 
 /*
+ * Nonzero when any byte of val is zero: (v - 0x01010101) & ~v & 0x80808080.
+ * The test does not depend on byte order, so lmwzb needs no endian case.
+ */
+static void gen_zero_byte(TCGv dst, TCGv val)
+{
+    TCGv t = tcg_temp_new();
+    TCGv n = tcg_temp_new();
+
+    tcg_gen_subi_i32(t, val, 0x01010101);
+    tcg_gen_not_i32(n, val);
+    tcg_gen_and_i32(t, t, n);
+    tcg_gen_andi_i32(dst, t, 0x80808080);
+}
+
+/*
+ * Store the bytes of val at addr up to and including its first zero byte, and
+ * leave the number stored in cnt: four when there is none. Byte order decides
+ * which byte of the register each address holds, so this one does take the
+ * endian case.
+ */
+static void gen_store_to_zero(DisasContext *dc, TCGv val, TCGv addr, TCGv cnt)
+{
+    TCGLabel *done = gen_new_label();
+
+    for (int i = 0; i < 4; i++) {
+        int shift = (dc->be ? 3 - i : i) * 8;
+        TCGv byte = tcg_temp_new();
+        TCGv at = tcg_temp_new();
+
+        tcg_gen_extract_i32(byte, val, shift, 8);
+        tcg_gen_addi_i32(at, addr, i);
+        tcg_gen_qemu_st_i32(byte, at, dc->mem_idx, MO_UB);
+        tcg_gen_movi_i32(cnt, i + 1);
+        tcg_gen_brcondi_i32(TCG_COND_EQ, byte, 0, done);
+    }
+    gen_set_label(done);
+}
+
+/*
+ * lmwzb/smwzb: the string-extension forms of lmw/smw, which stop at the word
+ * holding a zero byte. Only the `.bm` spelling exists -- ascending from [Ra],
+ * with Ra updated -- so any other mode is reserved.
+ *
+ * lmwzb reads whole words and leaves Ra past the last one; smwzb writes only
+ * as far as the zero byte and leaves Ra on the byte after it, which is what
+ * keeps glibc's strcpy from writing past the terminator it just copied.
+ * Registers are written as they are loaded: a stop leaves the rest of the list
+ * as it was.
+ */
+static void gen_lsmwzb(DisasContext *dc, const int *regs, int n, int ra,
+                       bool store, MemOp mop)
+{
+    TCGLabel *done = gen_new_label();
+    TCGv addr = tcg_temp_new();
+    TCGv cnt = tcg_temp_new();
+
+    tcg_gen_mov_i32(addr, cpu_R[ra]);
+    for (int i = 0; i < n; i++) {
+        if (store) {
+            gen_store_to_zero(dc, cpu_R[regs[i]], addr, cnt);
+            tcg_gen_add_i32(addr, addr, cnt);
+        } else {
+            TCGv val = tcg_temp_new();
+
+            tcg_gen_qemu_ld_i32(val, addr, dc->mem_idx, mop);
+            tcg_gen_mov_i32(cpu_R[regs[i]], val);
+            tcg_gen_addi_i32(addr, addr, 4);
+        }
+        if (i + 1 < n) {
+            TCGv zero = tcg_temp_new();
+
+            gen_zero_byte(zero, cpu_R[regs[i]]);
+            tcg_gen_brcondi_i32(TCG_COND_NE, zero, 0, done);
+        }
+    }
+    gen_set_label(done);
+    tcg_gen_mov_i32(cpu_R[ra], addr);
+}
+
+/*
  * lmw/smw: registers rb..re (when below $fp) and then fp, gp, lp, sp as
  * selected by enable4, in ascending order from the lowest address.
  */
@@ -195,10 +275,6 @@ static void gen_lsmw(DisasContext *dc, uint32_t insn)
     MemOp mop = MO_UL | dc->be |
                 (extract32(insn, 0, 2) == 1 ? MO_ALIGN : MO_UNALN);
 
-    if (extract32(insn, 0, 2) == 2) {
-        gen_reserved(dc);       /* lmwzb/smwzb */
-        return;
-    }
     if (rb < R_FP && re < R_FP) {
         for (int r = rb; r <= re; r++) {
             regs[n++] = r;
@@ -208,6 +284,14 @@ static void gen_lsmw(DisasContext *dc, uint32_t insn)
         if (en4 & (1 << i)) {
             regs[n++] = R_SP - i;
         }
+    }
+    if (extract32(insn, 0, 2) == 2) {
+        if (mode != 1 || n == 0) {
+            gen_reserved(dc);   /* lmwzb/smwzb exist only as `.bm` */
+        } else {
+            gen_lsmwzb(dc, regs, n, ra, store, mop);
+        }
+        return;
     }
     if (n == 0) {
         return;
